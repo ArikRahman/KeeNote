@@ -1,4 +1,4 @@
-# keynotes command runner (Blood package)
+# KeeNote command runner (Blood package)
 
 set shell := ["nu", "-c"]
 
@@ -37,11 +37,11 @@ lint:
 fix:
     {{blood}} lint --fix
 
-# Build dev binary -> ./keynote
+# Build dev binary -> ./keenote
 build:
     {{blood}} build
 
-# Build optimized binary -> ./keynote
+# Build optimized binary -> ./keenote
 release:
     {{blood}} build --release
 
@@ -68,9 +68,9 @@ map:
 guide topic="":
     {{blood}} guide {{topic}}
 
-# Remove build artifacts (.blood/, ./keynote)
+# Remove build artifacts (.blood/, ./keenote)
 clean:
-    rm -rf .blood keynote
+    rm -rf .blood keenote
 
 commit message:
     jj commit -m "{{ message }}"

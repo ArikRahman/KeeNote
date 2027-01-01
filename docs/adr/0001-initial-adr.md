@@ -1,13 +1,13 @@
-# AGENTS.md — KeeNotes
+# AGENTS.md — KeeNote
 
 ## Mission
 
-Build **KeeNotes**, a local-first, cross-platform graphical Markdown notes application whose authoritative storage is a standard **KeePass KDBX 4.x** database. KeeNotes is implemented **entirely in Blood**, including its GUI using Blood's GUI facilities. Do not substitute Rust, TypeScript, Tauri, Electron, or a web frontend. Prefer minimal dependencies and prioritize security, correctness, and interoperability over feature breadth.
+Build **KeeNote**, a local-first, cross-platform graphical Markdown notes application whose authoritative storage is a standard **KeePass KDBX 4.x** database. KeeNote is implemented **entirely in Blood**, including its GUI using Blood's GUI facilities. Do not substitute Rust, TypeScript, Tauri, Electron, or a web frontend. Prefer minimal dependencies and prioritize security, correctness, and interoperability over feature breadth.
 
 ## Non-negotiable decisions
 
-- A KeeNotes-created `.kdbx` vault is the source of truth. Do not use a plaintext note directory or SQLite as the primary store.
-- The MVP focuses on **KeeNotes-created vaults**, not arbitrary pre-existing password databases. Standard KeePassXC should be able to open the vault and read notes and attachments.
+- A KeeNote-created `.kdbx` vault is the source of truth. Do not use a plaintext note directory or SQLite as the primary store.
+- The MVP focuses on **KeeNote-created vaults**, not arbitrary pre-existing password databases. Standard KeePassXC should be able to open the vault and read notes and attachments.
 - Each note is a standard KDBX entry. Store its title in the standard Title field, Markdown body in Notes, and UUIDv7 in a custom field named `KeeNotes.ID`. Keep the native KDBX entry UUID distinct.
 - Use KDBX groups as folders. Preserve their native stable UUIDs as group identities. Notes belong to a group through the standard KDBX hierarchy, not a redundant mutable folder path.
 - Attachments belong to individual KDBX entries and should appear in an attachments panel, analogous to KeePassXC. Inline attachment URIs are a later feature.
@@ -65,7 +65,7 @@ Create daily notes from a configurable Markdown template. Assign a normal UUIDv7
 
 ### Open
 
-1. Select a KeeNotes-created `.kdbx` file.
+1. Select a KeeNote-created `.kdbx` file.
 2. Prompt for master password; do not persist it in plaintext.
 3. Validate and decrypt the vault.
 4. Identify notes using `KeeNotes.ID`; read the KDBX group hierarchy.
@@ -100,7 +100,7 @@ No automatic KDBX merge is required for MVP.
 
 ## MVP order
 
-1. **KDBX vault foundation:** create, unlock, read, safely write, and reopen a KeeNotes-created KDBX 4.x vault; verify KeePassXC interoperability.
+1. **KDBX vault foundation:** create, unlock, read, safely write, and reopen a KeeNote-created KDBX 4.x vault; verify KeePassXC interoperability.
 2. **Markdown CRUD:** create, edit, delete, and browse notes and KDBX groups in a simple Blood GUI.
 3. **Stable IDs:** generate, persist, validate, and resolve UUIDv7 note IDs.
 4. **ID links and backlinks:** parse canonical links, navigate targets, and display incoming links.
@@ -110,7 +110,7 @@ No automatic KDBX merge is required for MVP.
 ## Testing requirements
 
 - Round-trip vault creation and reopening; verify Markdown byte/content preservation where expected.
-- Open a KeeNotes-created vault in KeePassXC and inspect title, Notes field, custom ID, group, and attachment.
+- Open a KeeNote-created vault in KeePassXC and inspect title, Notes field, custom ID, group, and attachment.
 - Verify IDs survive rename, move, save, reopen, and history revisions.
 - Verify backlink results update after edits and remain valid after renames.
 - Verify duplicate IDs and missing targets are handled safely.
@@ -124,7 +124,7 @@ No automatic KDBX merge is required for MVP.
 - Implement small vertical slices that compile and run with the actual Blood toolchain.
 - Inspect repository conventions and compiler/tool versions before writing code.
 - Prefer explicit invariants, tests, and error handling to speculative abstractions.
-- Keep the vault format standard and document every KeeNotes-specific custom field.
+- Keep the vault format standard and document every KeeNote-specific custom field.
 - Do not introduce SQLite or an additional language without a new explicit project decision.
 - Do not silently weaken encryption, persistence guarantees, or KeePassXC compatibility to make a feature work.
 - When a requirement conflicts with technical constraints, explain the tradeoff and preserve data safety first.

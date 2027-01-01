@@ -1,4 +1,14 @@
-namespace keynote
+namespace keenote
+
+/// Header height in points; the header doubles as the custom titlebar.
+priv const HEADER_H: f32 = 52.0
+/// Custom traffic-light position inside the header, from the leading/top edges.
+priv const TRAFFIC_START: f32 = 18.0
+priv const TRAFFIC_TOP: f32 = 18.0
+/// Header left padding that clears the three traffic lights.
+priv const HEADER_INSET: f32 = 82.0
+/// Sidebar width in points.
+priv const SIDEBAR_W: f32 = 232.0
 
 /// Messages sent by the editor window.
 enum Msg {
@@ -64,7 +74,7 @@ fn replace_text(mut s: State, text: str) {
 }
 
 /// Loads `path` into the editor and makes it the save target.
-fn open_note(mut s: State, path: str) needs { std.sys.Fs } {
+fn open_note(mut s: State, path: str) needs { std.sys.Fs } requires path.len() > 0u64 {
     let p = path.clone()
     let loaded: Option<str> = try {
         let text = std.sys.Fs.read_text(p)?
@@ -84,33 +94,103 @@ fn open_note(mut s: State, path: str) needs { std.sys.Fs } {
     }
 }
 
+/// Number of whitespace-separated words in `text`.
+fn count_words(text: str) -> u64 ensures { r => r <= text.len() } {
+    let flat = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let n: u64 = 0u64
+    for word in flat.split(" ") {
+        if !word.is_empty() { n += 1u64 }
+    }
+    n
+}
+
+/// Status-dot color: green saved, amber pending, red failed, subtle idle.
+fn status_color(status: str, t: ui.Theme) -> ui.Color {
+    if status.starts_with("Save failed") || status.starts_with("Open failed") {
+        ui.Color.from_rgb(0xfb9890u32, 1.0)
+    } else if status.starts_with("Saved to") {
+        ui.Color.from_rgb(0x7ccd8eu32, 1.0)
+    } else if status == "Unsaved changes" || status == "Enter a file path" {
+        ui.Color.from_rgb(0xe0ae57u32, 1.0)
+    } else {
+        t.subtle
+    }
+}
+
 fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let panel = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(8.0) })
+    let root = v.style(ui.Style.plain().with_bg(t.bg))
+    let header_st = v.style(ui.Style.plain().with_bg(t.surface).with_pad(ui.Insets { left: HEADER_INSET, top: 0.0, right: 14.0, bottom: 0.0 }))
+    let body_st = v.style(ui.Style.plain().with_pad_all(12.0))
+    let footer_st = v.style(ui.Style.plain().with_bg(t.bg).with_pad_xy(16.0, 0.0))
+    let panel_st = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(10.0).with_corners(.Rounded).with_pad_all(10.0))
+    let field_st = v.style(ui.Style.plain().with_bg(t.bg).with_border(1.0, t.border).with_radius(7.0).with_pad_xy(10.0, 0.0).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)).with_color(t.text))
+    let editor_font = ui.Font.sized(14.5, ui.FACE_REGULAR)
+    let editor_st = v.style(ui.Style.plain().with_bg(t.bg).with_border(1.0, t.border).with_radius(8.0).with_pad_all(14.0).with_font(editor_font).with_color(t.text))
+    let title_st = v.style(ui.Style.plain().with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_color(t.text))
+    let file_title_st = v.style(ui.Style.plain().with_font(ui.Font.sized(12.5, ui.FACE_MEDIUM)).with_color(t.text))
+    let muted_st = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(t.muted))
+    let subtle_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_REGULAR)).with_color(t.subtle))
+    let section_st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.0, ui.FACE_SEMIBOLD)).with_color(t.subtle))
+    let brand_st = v.style(ui.Style.plain().with_bg(t.accent).with_radius(2.0).with_corners(.Rounded))
+    let dot_st = v.style(ui.Style.plain().with_bg(status_color(s.status, t)).with_radius(4.0).with_corners(.Circle))
+    let item_st = v.style(ui.Style.plain().with_bg(t.surface).with_hover_bg(t.border).with_pressed_bg(t.border).with_radius(6.0).with_pad_xy(10.0, 0.0))
+    let active_st = v.style(ui.Style.plain().with_bg(t.accent.with_alpha(0.18)).with_hover_bg(t.accent.with_alpha(0.26)).with_pressed_bg(t.accent.with_alpha(0.30)).with_radius(6.0).with_pad_xy(10.0, 0.0))
+    let item_text_st = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(t.muted))
+    let active_text_st = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)).with_color(ui.Color.from_rgb(0xfca5a5u32, 1.0)))
     let toggle_label = if s.sidebar_open { "Hide" } else { "Files" }
-    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
-        v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "sidebar-toggle", toggle_label, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.ToggleSidebar)
-            v.field("path", "File", s.path.clone(), ui.FieldSpec {}, { move p => Msg.Path(p) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: 12.0, align: .Center, style: header_st }) { mut v =>
+            ui.kit.icon_button(mut v, "sidebar-toggle", toggle_label, "sidebar.left", .Sm, .Ghost, .Dark, Msg.ToggleSidebar)
+            v.rect("brand", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: brand_st })
+            v.text("title", "KeeNote", title_st)
+            v.field("path", "File", s.path.clone(), ui.FieldSpec { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.Path(p) })
+            v.spacer("header-gap", .Fill, .Fixed { pt: 0.0 })
+            ui.kit.kbd(mut v, "kbd-save", "⌘S", .Dark)
             ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Save)
             v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, Msg.Save)
         }
-        v.text("status", s.status.clone(), muted)
-        v.row("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        ui.kit.divider_h(mut v, "header-rule", .Dark)
+        v.row("body", ui.Box { h: .Fill, gap: 10.0, style: body_st }) { mut v =>
             if s.sidebar_open {
-                v.col("sidebar", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, gap: 4.0, style: panel }) { mut v =>
-                    v.text("files-title", "Files", muted)
-                    v.scroll("files", ui.Box { h: .Fill, w: .Fill, gap: 4.0 }) { mut v =>
+                v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
+                    v.row("files-head", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("files-title", "FILES", section_st)
+                        v.spacer("files-gap", .Fill, .Fixed { pt: 0.0 })
+                        ui.kit.badge(mut v, "files-count", "${s.files.len()}", .Neutral, .Dark)
+                    }
+                    v.scroll("files", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
+                        if s.files.len() == 0u64 {
+                            v.text("files-empty", "No .md files here", muted_st)
+                        }
                         for name in s.files {
                             let file = name.clone()
-                            ui.kit.button(mut v, "file-${file}", file.clone(), ui.kit.ButtonStyle { kind: .Ghost, fill: true }, .Dark, Msg.Open(file))
+                            let row_st = if file == s.path { active_st } else { item_st }
+                            let label_st = if file == s.path { active_text_st } else { item_text_st }
+                            v.row("file-${file}", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                                v.text("name", file.clone(), label_st)
+                            }
+                            v.on_click(Msg.Open(file))
                         }
                     }
                 }
             }
-            v.editor("note", "Markdown", s.doc, s.pane, ui.EditorSpec { h: .Fill }, { move c => Msg.Edited(c) })
+            v.col("editor", ui.Box { h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
+                v.row("editor-head", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("editor-name", s.path.clone(), file_title_st)
+                    if s.status == "Unsaved changes" {
+                        ui.kit.badge(mut v, "dirty", "Edited", .Warn, .Dark)
+                    }
+                }
+                v.editor("note", "Markdown", s.doc, s.pane, ui.EditorSpec { h: .Fill, font: .Some(editor_font), style: editor_st }, { move c => Msg.Edited(c) })
+            }
+        }
+        ui.kit.divider_h(mut v, "footer-rule", .Dark)
+        v.row("footer", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, style: footer_st }) { mut v =>
+            v.rect("status-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            v.text("status", s.status.clone(), muted_st)
+            v.spacer("footer-gap", .Fill, .Fixed { pt: 0.0 })
+            v.text("stats", "${count_words(s.doc.text())} words  ·  ${s.doc.line_count()} lines", subtle_st)
         }
     }
 }
@@ -130,6 +210,12 @@ fn save_text(mut s: State) needs { std.sys.Fs } {
     }
 }
 
+/// Window shell: one standard dark window, traffic lights centered in the custom header.
+fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "KeeNote", 980.0, 660.0)
+    sh.traffic_light_inset(ui.TrafficLightInset { start: TRAFFIC_START, top: TRAFFIC_TOP })
+}
+
 pub fn main() -> u8 {
     let .Some(doc) = ui.SharedDocument.new(ui.key("note-doc"), "# Note\n", ui.doc.HistoryLimit {}, 2u64) else {
         return 2u8
@@ -144,7 +230,10 @@ pub fn main() -> u8 {
         files: Vec.new()
     }
     provide { std.sys.Host, ui.WindowHost } {
-        ui.run("Keynote", 760.0, 600.0, state, draw, |mut s, move msg, move cmds| -> ui.Cmds<Msg> {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let status: u8 = 0u8
+        while r.next(mut state, shell, { _w, s, mut v => draw(s, mut v) }, |mut s, move msg, mut _cmds| {
             match move msg {
                 .Edited(change) => {
                     if s.doc.apply_change(change) is .Some(_) {
@@ -162,8 +251,13 @@ pub fn main() -> u8 {
                 }
                 .Open(name) => open_note(mut s, name)
             }
-            move cmds
-        })
+        }) {
+            if r.has_open_error(ui.app.MAIN) {
+                status = 2u8
+                break
+            }
+        }
+        status
     }
 }
 
