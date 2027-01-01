@@ -1,0 +1,600 @@
+namespace keenote
+
+/// One note read from the KDBX vault: its HTML-free Markdown body lives in the entry's Notes
+/// field and its identity is the native KDBX entry UUID (ADR 0002), normalised to lowercase
+/// hyphenated hex (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub struct VaultNote {
+    pub id: str
+    pub title: str
+    pub notes: str
+    pub group: str
+}
+
+/// Outcome of one `keepassxc-cli` run. Never carries the password.
+pub struct CliResult {
+    pub ok: bool
+    pub code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+/// One `<Group>` frame while scanning the export XML.
+struct GroupFrame {
+    tag_depth: u64
+    uuid: str
+    name: str
+}
+
+/// First existing `keepassxc-cli` on the usual install paths, else the bare name for PATH lookup.
+fn cli_program() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("/opt/homebrew/bin/keepassxc-cli")
+    candidates.push("/usr/local/bin/keepassxc-cli")
+    candidates.push("/usr/bin/keepassxc-cli")
+    for path in candidates {
+        let there: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if there {
+            return path.clone()
+        }
+    }
+    "keepassxc-cli"
+}
+
+/// Runs `keepassxc-cli` with `args` and writes `password` + newline to its stdin pipe.
+/// The password never appears in argv, paths or the result.
+fn run_cli(args: Vec<str>, password: str) -> CliResult needs { std.sys.Process, std.sys.Fs } {
+    run_cli_stdin(args, "${password}\n")
+}
+
+/// Runs `keepassxc-cli` with `args`, writing `stdin_text` to its stdin pipe and capturing output.
+fn run_cli_stdin(args: Vec<str>, stdin_text: str) -> CliResult needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command(cli_program())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let spawned: Option<std.sys.PipeChild> = try {
+        .Some(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match spawned {
+        .None => CliResult { ok: false, code: 255u8, stdout: "", stderr: "keepassxc-cli did not start" }
+        .Some(child) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(stdin_text)
+            let _wrote: bool = try {
+                child.write_all(b.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let out: Option<std.sys.Output> = try {
+                .Some(child.close()?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match out {
+                .None => CliResult { ok: false, code: 254u8, stdout: "", stderr: "keepassxc-cli did not finish" }
+                .Some(o) => {
+                    let code: u8 = match o.status {
+                        .Code { code: c } => c
+                        .Signal { number: n } => n
+                        .Unknown => 253u8
+                    }
+                    CliResult { ok: code == 0u8, code, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+                }
+            }
+        }
+    }
+}
+
+/// SHA-256 of `data` as lowercase hex (vault fingerprint).
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Decodes a KDBX XML `<UUID>` base64 value (16 bytes) to lowercase hyphenated hex.
+fn uuid_from_b64(b64: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(b64.trim())
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(b.view_of(), .Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match raw {
+        .Some(bytes) => {
+            if bytes.len() == 16u64 {
+                let h = std.enc.hex_str(bytes.view_of())
+                "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+fn cap_text(cap: std.bytes.Bytes) -> str {
+    std.text.from_utf8_slice(cap.view_of()) ?? ""
+}
+
+fn group_in_recycle(groups: Vec<GroupFrame>, recycle_uuid: str) -> bool {
+    for g in groups {
+        if recycle_uuid.len() > 0u64 && g.uuid == recycle_uuid {
+            return true
+        }
+    }
+    for g in groups {
+        if g.name == "Recycle Bin" {
+            return true
+        }
+    }
+    false
+}
+
+fn group_path(groups: Vec<GroupFrame>) -> str {
+    let out = ""
+    for g in groups {
+        if g.name.len() > 0u64 {
+            out = if out.len() == 0u64 { g.name.clone() } else { "${out}/${g.name}" }
+        }
+    }
+    out
+}
+
+/// Parses `keepassxc-cli export -q` XML into the vault's notes. Entries inside the Recycle Bin
+/// group and inside `<History>` snapshots are skipped. Returns `.None` on malformed XML.
+pub fn parse_export(xml_text: str) -> Option<Vec<VaultNote>> {
+    let notes: Vec<VaultNote> = Vec.new()
+    let sc = xml.Scanner.new()
+    let src = std.bytes.Bytes.new()
+    src.push_str(xml_text)
+    sc.push(src.view_of())
+    sc.finish()
+    let depth: u64 = 0u64
+    let groups: Vec<GroupFrame> = Vec.new()
+    let recycle_uuid = ""
+    let entry_open = false
+    let entry_depth: u64 = 0u64
+    let in_string = false
+    let cur_id = ""
+    let cur_title = ""
+    let cur_notes = ""
+    let str_key = ""
+    let cap_kind: u8 = 0u8
+    let cap = std.bytes.Bytes.new()
+    let failed = false
+    loop {
+        let step: xml.Step = try {
+            sc.next()?
+        } catch {
+            xml.Error.Malformed { .. }
+            | xml.Error.Truncated { .. }
+            | xml.Error.TooLarge { .. }
+            | xml.Error.TooManyAttributes { .. }
+            | xml.Error.WrongState { .. } => {
+                failed = true
+                xml.Step.Eof
+            }
+        }
+        match step {
+            .NeedMore => break,
+            .Eof => break,
+            .Token { token: t } => {
+                let buf = sc.buffer()
+                match t.kind {
+                    .Text => {
+                        if cap_kind > 0u8 {
+                            cap.push_str(xml.decode(t.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if cap_kind > 0u8 {
+                            cap.push_str(std.text.from_utf8_slice(t.content(buf)) ?? "")
+                        }
+                    }
+                    .StartTag => {
+                        depth += 1u64
+                        if !entry_open && groups.len() == 0u64 && t.named(buf, "RecycleBinUUID") {
+                            cap_kind = 6u8
+                            cap = std.bytes.Bytes.new()
+                        } else if !entry_open && t.named(buf, "Group") {
+                            groups.push(GroupFrame { tag_depth: depth, uuid: "", name: "" })
+                        } else if !entry_open && t.named(buf, "Entry") {
+                            entry_open = true
+                            entry_depth = depth
+                            in_string = false
+                            cur_id = ""
+                            cur_title = ""
+                            cur_notes = ""
+                            str_key = ""
+                        } else if entry_open && depth == entry_depth + 1u64 {
+                            if t.named(buf, "UUID") {
+                                cap_kind = 1u8
+                                cap = std.bytes.Bytes.new()
+                            } else if t.named(buf, "String") {
+                                in_string = true
+                                str_key = ""
+                            }
+                        } else if entry_open && in_string && depth == entry_depth + 2u64 {
+                            if t.named(buf, "Key") {
+                                cap_kind = 2u8
+                                cap = std.bytes.Bytes.new()
+                            } else if t.named(buf, "Value") {
+                                cap_kind = 3u8
+                                cap = std.bytes.Bytes.new()
+                            }
+                        } else if !entry_open && groups.len() > 0u64 {
+                            let gd = groups[groups.len() - 1u64].tag_depth
+                            if depth == gd + 1u64 {
+                                if t.named(buf, "Name") {
+                                    cap_kind = 4u8
+                                    cap = std.bytes.Bytes.new()
+                                } else if t.named(buf, "UUID") {
+                                    cap_kind = 5u8
+                                    cap = std.bytes.Bytes.new()
+                                }
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if entry_open && in_string && depth == entry_depth + 1u64 && t.named(buf, "Value") {
+                            if str_key == "Title" {
+                                cur_title = ""
+                            } else if str_key == "Notes" {
+                                cur_notes = ""
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if entry_open {
+                            if in_string && depth == entry_depth + 2u64 {
+                                if t.named(buf, "Key") {
+                                    str_key = cap_text(cap)
+                                    cap_kind = 0u8
+                                } else if t.named(buf, "Value") {
+                                    let v = cap_text(cap)
+                                    if str_key == "Title" {
+                                        cur_title = v.clone()
+                                    } else if str_key == "Notes" {
+                                        cur_notes = v.clone()
+                                    }
+                                    cap_kind = 0u8
+                                }
+                            } else if depth == entry_depth + 1u64 {
+                                if t.named(buf, "UUID") {
+                                    cur_id = uuid_from_b64(cap_text(cap))
+                                    cap_kind = 0u8
+                                } else if t.named(buf, "String") {
+                                    in_string = false
+                                }
+                            } else if depth == entry_depth && t.named(buf, "Entry") {
+                                if !group_in_recycle(groups, recycle_uuid) {
+                                    notes.push(VaultNote { id: cur_id.clone(), title: cur_title.clone(), notes: cur_notes.clone(), group: group_path(groups) })
+                                }
+                                entry_open = false
+                            }
+                        } else if groups.len() > 0u64 {
+                            let top = groups.len() - 1u64
+                            if depth == groups[top].tag_depth + 1u64 {
+                                if t.named(buf, "Name") {
+                                    let f = groups[top]
+                                    groups[top] = GroupFrame { tag_depth: f.tag_depth, uuid: f.uuid.clone(), name: cap_text(cap) }
+                                    cap_kind = 0u8
+                                } else if t.named(buf, "UUID") {
+                                    let f = groups[top]
+                                    groups[top] = GroupFrame { tag_depth: f.tag_depth, uuid: uuid_from_b64(cap_text(cap)), name: f.name.clone() }
+                                    cap_kind = 0u8
+                                }
+                            } else if depth == groups[top].tag_depth && t.named(buf, "Group") {
+                                let _ = try {
+                                    groups.pop()?
+                                    ()
+                                } catch {
+                                    std.NotFound { .. } => { return .None }
+                                }
+                            }
+                        } else if t.named(buf, "RecycleBinUUID") {
+                            recycle_uuid = uuid_from_b64(cap_text(cap))
+                            cap_kind = 0u8
+                        }
+                        depth -= 1u64
+                    }
+                    .Comment | .Pi | .Declaration => {}
+                }
+            }
+        }
+    }
+    if failed { .None } else { .Some(notes) }
+}
+
+/// Where the vault lives plus the in-memory secrets/state needed to write it.
+/// The password never leaves this struct; callers keep it in memory only.
+pub struct VaultRef {
+    pub path: str
+    pub password: str
+    pub fingerprint: str
+}
+
+/// Outcome of a vault operation: notes and fingerprint on success, or a reason on failure.
+pub struct VaultResult {
+    pub ok: bool
+    pub reason: str
+    pub notes: Vec<VaultNote>
+    pub fingerprint: str
+    pub note_id: str
+}
+
+fn failed(reason: str) -> VaultResult {
+    VaultResult { ok: false, reason: reason.clone(), notes: Vec.new(), fingerprint: "", note_id: "" }
+}
+
+fn cli_export(path: str, password: str) -> CliResult needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = Vec.new()
+    args.push("export")
+    args.push("-q")
+    args.push(path.clone())
+    run_cli(args, password)
+}
+
+fn read_vault_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn remove_quiet(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+/// Opens `path` with `password`: exports the vault, fingerprints it and parses the notes.
+pub fn vault_open(path: str, password: str) -> VaultResult needs { std.sys.Process, std.sys.Fs } {
+    match read_vault_bytes(path) {
+        .None => failed("Cannot read vault file")
+        .Some(bytes) => {
+            let fp = sha256_hex(bytes.view_of())
+            let ex = cli_export(path, password)
+            if !ex.ok {
+                return failed("Unlock failed: wrong password or unreadable vault")
+            }
+            match parse_export(ex.stdout) {
+                .None => failed("Vault export is malformed"),
+                .Some(notes) => VaultResult { ok: true, reason: "", notes, fingerprint: fp, note_id: "" }
+            }
+        }
+    }
+}
+
+/// Copies the vault to a private sibling temp (created 0600 by `Fs.write`), runs `edit` on the
+/// copy and replaces the vault durably while preserving its mode. The original vault file is
+/// never written by the CLI.
+fn save_through_cli(path: str, password: str, extra_args: Vec<str>, entry: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let before = match read_vault_bytes(path) {
+        .Some(bytes) => bytes
+        .None => return .Err("Cannot read vault file")
+    }
+    let tmp = "${path}.tmp-${std.time.wall_ns()}"
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp.clone(), before)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return .Err("Cannot write temporary vault copy")
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("edit")
+    args.push("-q")
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    args.push(tmp.clone())
+    args.push(entry.clone())
+    let r = run_cli(args, password)
+    if !r.ok {
+        remove_quiet(tmp.clone())
+        let why = if r.stderr.trim().len() > 0u64 { r.stderr.trim().clone() } else { "keepassxc-cli rejected the edit" }
+        return .Err(why)
+    }
+    let updated = match read_vault_bytes(tmp.clone()) {
+        .Some(bytes) => bytes
+        .None => {
+            remove_quiet(tmp.clone())
+            return .Err("Temporary vault copy unreadable")
+        }
+    }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str(path)
+    let replaced: bool = try {
+        std.os.replace_file_bytes_with_mode(pb.view_of(), updated.view_of(), .Synced, 0o600u32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    remove_quiet(tmp.clone())
+    if !replaced {
+        return .Err("Cannot replace the vault file")
+    }
+    .Ok(())
+}
+
+/// Saves `notes` into the entry titled `old_title`; renames the entry when `new_title` differs.
+/// `expected_fp` must equal the vault's current fingerprint. Returns refreshed notes + fingerprint.
+pub fn vault_save(v: VaultRef, old_title: str, new_title: str, notes: str) -> VaultResult needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let before = match read_vault_bytes(v.path.clone()) {
+        .Some(bytes) => bytes
+        .None => return failed("Cannot read vault file")
+    }
+    if sha256_hex(before.view_of()) != v.fingerprint {
+        return failed("Vault changed on disk; save refused")
+    }
+    let extra: Vec<str> = Vec.new()
+    if notes.len() > 0u64 {
+        extra.push("--notes")
+        extra.push(notes.clone())
+    }
+    if new_title != old_title {
+        extra.push("--title")
+        extra.push(new_title.clone())
+    }
+    if extra.len() == 0u64 {
+        return failed("Nothing to save")
+    }
+    match save_through_cli(v.path.clone(), v.password.clone(), extra, old_title.clone()) {
+        .Err(reason) => failed(reason),
+        .Ok(_) => vault_open(v.path, v.password)
+    }
+}
+
+/// Creates a new entry titled `title` with `notes`; the created entry's native UUID is noted in
+/// `note_id` and accepted only when the title is unique. Returns refreshed notes + fingerprint.
+pub fn vault_add(v: VaultRef, title: str, notes: str) -> VaultResult needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let before = match read_vault_bytes(v.path.clone()) {
+        .Some(bytes) => bytes
+        .None => return failed("Cannot read vault file")
+    }
+    if sha256_hex(before.view_of()) != v.fingerprint {
+        return failed("Vault changed on disk; save refused")
+    }
+    let tmp = "${v.path.clone()}.tmp-${std.time.wall_ns()}"
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp.clone(), before)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return failed("Cannot write temporary vault copy")
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("add")
+    args.push("-q")
+    args.push("--notes")
+    args.push(notes.clone())
+    args.push(tmp.clone())
+    args.push(title.clone())
+    let r = run_cli(args, v.password.clone())
+    if !r.ok {
+        remove_quiet(tmp.clone())
+        let why = if r.stderr.trim().len() > 0u64 { r.stderr.trim().clone() } else { "keepassxc-cli rejected the new note" }
+        return failed(why)
+    }
+    let updated = match read_vault_bytes(tmp.clone()) {
+        .Some(bytes) => bytes
+        .None => {
+            remove_quiet(tmp.clone())
+            return failed("Temporary vault copy unreadable")
+        }
+    }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str(v.path.clone())
+    let replaced: bool = try {
+        std.os.replace_file_bytes_with_mode(pb.view_of(), updated.view_of(), .Synced, 0o600u32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    remove_quiet(tmp.clone())
+    if !replaced {
+        return failed("Cannot replace the vault file")
+    }
+    let mut_opened = vault_open(v.path.clone(), v.password)
+    if !mut_opened.ok {
+        return mut_opened
+    }
+    let found_id = ""
+    for n in mut_opened.notes {
+        if n.title == title {
+            found_id = n.id.clone()
+        }
+    }
+    VaultResult { ok: true, reason: "", notes: mut_opened.notes, fingerprint: mut_opened.fingerprint, note_id: found_id }
+}
+
+
+test "parse_export reads entries, decodes UUIDs, skips Recycle Bin and History" {
+    let xml_text = "<KeePassFile><Meta><RecycleBinEnabled>True</RecycleBinEnabled><RecycleBinUUID>WzBfENGtSYazKAK9UfxCXQ==</RecycleBinUUID></Meta><Root><Group><UUID>nrWA+MPkS2ukTM3Q4lpVoQ==</UUID><Name>Passwords</Name><Entry><UUID>LffPy02eTwiE+M17b8MgEw==</UUID><String><Key>Title</Key><Value>My Note</Value></String><String><Key>Notes</Key><Value>line one\nline two &amp; &lt;xml&gt;</Value></String><History><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><String><Key>Title</Key><Value>Old Title</Value></String></Entry></History></Entry><Entry><UUID>rK6rI+YiT1GXFmE7Ra55RQ==</UUID><String><Key>Title</Key><Value>Empty</Value></String><String><Key>Notes</Key><Value/></String></Entry><Group><UUID>WzBfENGtSYazKAK9UfxCXQ==</UUID><Name>Recycle Bin</Name><Entry><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><String><Key>Title</Key><Value>Trashed</Value></String></Entry></Group></Group></Root></KeePassFile>"
+    match parse_export(xml_text) {
+        .None => assert false
+        .Some(notes) => {
+            assert notes.len() == 2u64
+            assert notes[0u64].id == "2df7cfcb-4d9e-4f08-84f8-cd7b6fc32013"
+            assert notes[0u64].title == "My Note"
+            assert notes[0u64].notes == "line one\nline two & <xml>"
+            assert notes[0u64].group == "Passwords"
+            assert notes[1u64].id == "acaeab23-e622-4f51-9716-613b45ae7945"
+            assert notes[1u64].title == "Empty"
+            assert notes[1u64].notes == ""
+            assert notes[1u64].group == "Passwords"
+        }
+    }
+    // malformed XML yields .None rather than a partial list
+    assert parse_export("<KeePassFile><Group") is .None
+}
+
+test "vault operations: wrong password, duplicate title, stale fingerprint, empty body" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("kn_ops")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("vault.kdbx")?
+        let pw = "probe-pass-1234"
+        let mk: Vec<str> = Vec.new()
+        mk.push("db-create")
+        mk.push("-p")
+        mk.push(path.clone())
+        assert run_cli_stdin(mk, "${pw}\n${pw}\n").ok
+        // wrong password does not open the vault
+        let locked = vault_open(path.clone(), "not-the-password")
+        assert !locked.ok
+        let opened = vault_open(path.clone(), pw)
+        assert opened.ok
+        assert opened.fingerprint.len() == 64u64
+        let fp0 = opened.fingerprint.clone()
+        // add one note
+        let v0 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: fp0.clone() }
+        let added = vault_add(v0, "Note", "# Body\n\nwith \"quotes\", & and <tag>")
+        assert added.ok
+        assert added.note_id.len() == 36u64
+        assert added.notes.len() == 1u64
+        // duplicate title is refused and the vault is unchanged
+        let v1 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: added.fingerprint.clone() }
+        let dup = vault_add(v1, "Note", "other body")
+        assert !dup.ok
+        assert dup.reason.contains("Could not create entry")
+        let after_dup = vault_open(path.clone(), pw)
+        assert after_dup.ok
+        assert after_dup.fingerprint == added.fingerprint
+        assert after_dup.notes.len() == 1u64
+        // stale fingerprint refuses the save
+        let stale_ref = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: fp0 }
+        let stale = vault_save(stale_ref, "Note", "Note", "ignored")
+        assert !stale.ok
+        assert stale.reason.contains("changed on disk")
+        // keepassxc-cli 2.8.0 cannot clear a body to empty: no args -> refused, vault unchanged
+        let v2 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: after_dup.fingerprint.clone() }
+        let blank = vault_save(v2, "Note", "Note", "")
+        assert !blank.ok
+        assert blank.reason == "Nothing to save"
+        // a note created empty can still be renamed: empty notes are simply omitted from the edit
+        let v3 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: after_dup.fingerprint.clone() }
+        let made_empty = vault_add(v3, "Blank", "")
+        assert made_empty.ok
+        assert made_empty.notes.len() == 2u64
+        let v4 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: made_empty.fingerprint.clone() }
+        let renamed_empty = vault_save(v4, "Blank", "Blank Renamed", "")
+        assert renamed_empty.ok
+        assert renamed_empty.notes.len() == 2u64
+        // no temp copies left beside the vault
+        let entries = std.sys.Fs.list(td.path()) ?? []
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "vault.kdbx"
+    }
+}

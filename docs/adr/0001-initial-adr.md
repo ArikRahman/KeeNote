@@ -1,5 +1,7 @@
 # AGENTS.md — KeeNote
 
+> **Amended by [ADR 0002](0002-note-identity.md).** Note identity is the native KDBX entry UUID; `KeeNotes.ID` is dropped and `keenotes://note/<UUIDv7>` becomes `keenotes://note/<entry-uuid>`. Statements below about `KeeNotes.ID`, UUIDv7 note IDs, or in-app KDBX engineering are superseded. Everything else stands.
+
 ## Mission
 
 Build **KeeNote**, a local-first, cross-platform graphical Markdown notes application whose authoritative storage is a standard **KeePass KDBX 4.x** database. KeeNote is implemented **entirely in Blood**, including its GUI using Blood's GUI facilities. Do not substitute Rust, TypeScript, Tauri, Electron, or a web frontend. Prefer minimal dependencies and prioritize security, correctness, and interoperability over feature breadth.

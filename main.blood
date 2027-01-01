@@ -17,6 +17,12 @@ enum Msg {
     Save
     ToggleSidebar
     Open(str)
+    VaultPath(str)
+    Password(str)
+    Unlock
+    OpenVaultNote(str)
+    Title(str)
+    NewNote
 }
 
 /// Editor state: one shared document, its mounted pane, the save path, a status line and the sidebar.
@@ -27,6 +33,13 @@ struct State {
     status: str
     sidebar_open: bool
     files: Vec<str>
+    vault_path: str
+    password: str
+    vault_open: bool
+    fingerprint: str
+    notes: Vec<VaultNote>
+    active_title: str
+    title_input: str
 }
 
 /// Lists the Markdown files in `dir`, sorted by name.
@@ -86,6 +99,8 @@ fn open_note(mut s: State, path: str) needs { std.sys.Fs } requires path.len() >
         .Some(text) => {
             replace_text(mut s, text)
             s.path = p.clone()
+            s.active_title = ""
+            s.title_input = ""
             s.status = "Opened ${p}".clone()
         }
         .None => {
@@ -124,6 +139,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let body_st = v.style(ui.Style.plain().with_pad_all(12.0))
     let footer_st = v.style(ui.Style.plain().with_bg(t.bg).with_pad_xy(16.0, 0.0))
     let panel_st = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(10.0).with_corners(.Rounded).with_pad_all(10.0))
+    let card_st = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(10.0).with_corners(.Rounded).with_pad_all(20.0))
     let field_st = v.style(ui.Style.plain().with_bg(t.bg).with_border(1.0, t.border).with_radius(7.0).with_pad_xy(10.0, 0.0).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)).with_color(t.text))
     let editor_font = ui.Font.sized(14.5, ui.FACE_REGULAR)
     let editor_st = v.style(ui.Style.plain().with_bg(t.bg).with_border(1.0, t.border).with_radius(8.0).with_pad_all(14.0).with_font(editor_font).with_color(t.text))
@@ -140,57 +156,100 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let active_text_st = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)).with_color(ui.Color.from_rgb(0xfca5a5u32, 1.0)))
     let toggle_label = if s.sidebar_open { "Hide" } else { "Files" }
     v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: 12.0, align: .Center, style: header_st }) { mut v =>
-            ui.kit.icon_button(mut v, "sidebar-toggle", toggle_label, "sidebar.left", .Sm, .Ghost, .Dark, Msg.ToggleSidebar)
-            v.rect("brand", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: brand_st })
-            v.text("title", "KeeNote", title_st)
-            v.field("path", "File", s.path.clone(), ui.FieldSpec { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.Path(p) })
-            v.spacer("header-gap", .Fill, .Fixed { pt: 0.0 })
-            ui.kit.kbd(mut v, "kbd-save", "⌘S", .Dark)
-            ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Save)
-            v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, Msg.Save)
-        }
-        ui.kit.divider_h(mut v, "header-rule", .Dark)
-        v.row("body", ui.Box { h: .Fill, gap: 10.0, style: body_st }) { mut v =>
-            if s.sidebar_open {
-                v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
-                    v.row("files-head", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        v.text("files-title", "FILES", section_st)
-                        v.spacer("files-gap", .Fill, .Fixed { pt: 0.0 })
-                        ui.kit.badge(mut v, "files-count", "${s.files.len()}", .Neutral, .Dark)
+        if !s.vault_open {
+            v.col("unlock", ui.Box { h: .Fill, w: .Fill, gap: 0.0, align: .Center, justify: .Center, style: body_st }) { mut v =>
+                v.col("unlock-card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.row("unlock-head", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        v.rect("unlock-brand", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: brand_st })
+                        v.text("unlock-title", "Unlock vault", title_st)
                     }
-                    v.scroll("files", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
-                        if s.files.len() == 0u64 {
-                            v.text("files-empty", "No .md files here", muted_st)
+                    v.text("unlock-hint", "Master password for the KDBX vault", muted_st)
+                    v.field("vault-path", "Vault file", s.vault_path.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.VaultPath(p) })
+                    v.field("vault-password", "Password", s.password.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.Password(p) })
+                    v.text("password-note", "Shown in plain text: no masked field in ui yet", subtle_st)
+                    ui.kit.button(mut v, "unlock-button", "Unlock", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Unlock)
+                    v.text("unlock-status", s.status.clone(), muted_st)
+                }
+            }
+        } else {
+            v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: 12.0, align: .Center, style: header_st }) { mut v =>
+                ui.kit.icon_button(mut v, "sidebar-toggle", toggle_label, "sidebar.left", .Sm, .Ghost, .Dark, Msg.ToggleSidebar)
+                v.rect("brand", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: brand_st })
+                v.text("title", "KeeNote", title_st)
+                v.text("vault-name", s.vault_path.clone(), muted_st)
+                v.spacer("header-gap", .Fill, .Fixed { pt: 0.0 })
+                ui.kit.kbd(mut v, "kbd-save", "⌘S", .Dark)
+                ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Save)
+                v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, Msg.Save)
+            }
+            ui.kit.divider_h(mut v, "header-rule", .Dark)
+            v.row("body", ui.Box { h: .Fill, gap: 10.0, style: body_st }) { mut v =>
+                if s.sidebar_open {
+                    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
+                        v.row("vault-head", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("vault-title", "VAULT", section_st)
+                            v.spacer("vault-gap", .Fill, .Fixed { pt: 0.0 })
+                            ui.kit.badge(mut v, "vault-count", "${s.notes.len()}", .Neutral, .Dark)
+                            ui.kit.icon_button(mut v, "new-note", "New note", "plus", .Sm, .Ghost, .Dark, Msg.NewNote)
                         }
-                        for name in s.files {
-                            let file = name.clone()
-                            let row_st = if file == s.path { active_st } else { item_st }
-                            let label_st = if file == s.path { active_text_st } else { item_text_st }
-                            v.row("file-${file}", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-                                v.text("name", file.clone(), label_st)
+                        v.scroll("vault-notes", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
+                            if s.notes.len() == 0u64 {
+                                v.text("vault-empty", "No notes in the vault", muted_st)
                             }
-                            v.on_click(Msg.Open(file))
+                            for n in s.notes {
+                                let title = n.title.clone()
+                                let row_st = if title == s.active_title { active_st } else { item_st }
+                                let label_st = if title == s.active_title { active_text_st } else { item_text_st }
+                                v.row("vnote-${title}", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                                    v.text("name", title.clone(), label_st)
+                                }
+                                v.on_click(Msg.OpenVaultNote(title))
+                            }
+                        }
+                        ui.kit.divider_h(mut v, "sidebar-rule", .Dark)
+                        v.row("files-head", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("files-title", "FILES", section_st)
+                            v.spacer("files-gap", .Fill, .Fixed { pt: 0.0 })
+                            ui.kit.badge(mut v, "files-count", "${s.files.len()}", .Neutral, .Dark)
+                        }
+                        v.scroll("files", ui.Box { h: .Fill, w: .Fill, gap: 2.0 }) { mut v =>
+                            if s.files.len() == 0u64 {
+                                v.text("files-empty", "No .md files here", muted_st)
+                            }
+                            for name in s.files {
+                                let file = name.clone()
+                                let row_st = if s.active_title.len() == 0u64 && file == s.path { active_st } else { item_st }
+                                let label_st = if s.active_title.len() == 0u64 && file == s.path { active_text_st } else { item_text_st }
+                                v.row("file-${file}", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                                    v.text("name", file.clone(), label_st)
+                                }
+                                v.on_click(Msg.Open(file))
+                            }
                         }
                     }
                 }
-            }
-            v.col("editor", ui.Box { h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
-                v.row("editor-head", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    v.text("editor-name", s.path.clone(), file_title_st)
-                    if s.status == "Unsaved changes" {
-                        ui.kit.badge(mut v, "dirty", "Edited", .Warn, .Dark)
+                v.col("editor", ui.Box { h: .Fill, gap: 8.0, style: panel_st }) { mut v =>
+                    v.row("editor-head", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        if s.active_title.len() > 0u64 {
+                            v.field("note-title", "Title", s.title_input.clone(), ui.FieldSpec { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 30.0 }, style: field_st }, { move p => Msg.Title(p) })
+                            v.text("note-kind", "vault note", subtle_st)
+                        } else {
+                            v.text("editor-name", s.path.clone(), file_title_st)
+                        }
+                        if s.status == "Unsaved changes" {
+                            ui.kit.badge(mut v, "dirty", "Edited", .Warn, .Dark)
+                        }
                     }
+                    v.editor("note", "Markdown", s.doc, s.pane, ui.EditorSpec { h: .Fill, font: .Some(editor_font), style: editor_st }, { move c => Msg.Edited(c) })
                 }
-                v.editor("note", "Markdown", s.doc, s.pane, ui.EditorSpec { h: .Fill, font: .Some(editor_font), style: editor_st }, { move c => Msg.Edited(c) })
             }
-        }
-        ui.kit.divider_h(mut v, "footer-rule", .Dark)
-        v.row("footer", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, style: footer_st }) { mut v =>
-            v.rect("status-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
-            v.text("status", s.status.clone(), muted_st)
-            v.spacer("footer-gap", .Fill, .Fixed { pt: 0.0 })
-            v.text("stats", "${count_words(s.doc.text())} words  ·  ${s.doc.line_count()} lines", subtle_st)
+            ui.kit.divider_h(mut v, "footer-rule", .Dark)
+            v.row("footer", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, style: footer_st }) { mut v =>
+                v.rect("status-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                v.text("status", s.status.clone(), muted_st)
+                v.spacer("footer-gap", .Fill, .Fixed { pt: 0.0 })
+                v.text("stats", "${count_words(s.doc.text())} words  ·  ${s.doc.line_count()} lines", subtle_st)
+            }
         }
     }
 }
@@ -210,6 +269,119 @@ fn save_text(mut s: State) needs { std.sys.Fs } {
     }
 }
 
+/// Loads one vault note into the editor and selects it as the save target.
+fn open_vault_note(mut s: State, title: str) {
+    for n in s.notes {
+        if n.title == title {
+            replace_text(mut s, n.notes.clone())
+            s.active_title = n.title.clone()
+            s.title_input = n.title.clone()
+            s.status = "Opened ${n.title}".clone()
+        }
+    }
+}
+
+/// Unlocks the vault with `s.vault_path` and `s.password`; the password stays in memory only.
+fn unlock_vault(mut s: State) needs { std.sys.Process, std.sys.Fs } {
+    let r = vault_open(s.vault_path.clone(), s.password.clone())
+    if r.ok {
+        s.vault_open = true
+        s.notes = r.notes
+        s.fingerprint = r.fingerprint.clone()
+        s.active_title = ""
+        s.title_input = ""
+        s.status = "Unlocked ${s.notes.len()} notes"
+    } else {
+        s.status = "Unlock failed: ${r.reason}"
+    }
+}
+
+/// First unused `Untitled` / `Untitled N` title in `notes`.
+fn unique_untitled(notes: Vec<VaultNote>) -> str {
+    let n: u64 = 1u64
+    let candidate = "Untitled"
+    let taken = true
+    while taken {
+        taken = false
+        for note in notes {
+            if note.title == candidate {
+                taken = true
+            }
+        }
+        if taken {
+            n += 1u64
+            candidate = "Untitled ${n}"
+        }
+    }
+    candidate
+}
+
+/// Stored body of the vault note titled `title`.
+fn stored_notes(notes: Vec<VaultNote>, title: str) -> Option<str> {
+    for n in notes {
+        if n.title == title {
+            return .Some(n.notes.clone())
+        }
+    }
+    .None
+}
+
+/// Saves the active vault note (title + Notes field) through keepassxc-cli; renames on title edit.
+fn save_vault_note(mut s: State) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let old_title = s.active_title.clone()
+    let new_title = s.title_input.clone()
+    if new_title.trim().len() == 0u64 {
+        s.status = "Save failed: title cannot be empty"
+        return
+    }
+    let text = s.doc.text().clone()
+    let body_empty = text.len() == 0u64
+    let stored = stored_notes(s.notes, old_title)
+    if body_empty {
+        // keepassxc-cli 2.8.0 ignores `--notes ""`; clearing a written body is not possible
+        match stored {
+            .Some(current) => {
+                if current.len() > 0u64 {
+                    s.status = "Save failed: keepassxc-cli 2.8.0 cannot clear a note body to empty"
+                    return
+                }
+            }
+            .None => {}
+        }
+        if new_title == old_title {
+            s.status = "Saved to vault: ${old_title}"
+            return
+        }
+    }
+    let v = VaultRef { path: s.vault_path.clone(), password: s.password.clone(), fingerprint: s.fingerprint.clone() }
+    let r = vault_save(v, old_title, new_title.clone(), s.doc.text())
+    if r.ok {
+        s.fingerprint = r.fingerprint.clone()
+        s.notes = r.notes
+        s.active_title = new_title.clone()
+        s.title_input = new_title.clone()
+        s.status = "Saved to vault: ${new_title}"
+    } else {
+        s.status = "Save failed: ${r.reason}"
+    }
+}
+
+/// Creates a new vault note holding the current document text and selects it.
+fn create_note(mut s: State) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let title = unique_untitled(s.notes)
+    let v = VaultRef { path: s.vault_path.clone(), password: s.password.clone(), fingerprint: s.fingerprint.clone() }
+    let r = vault_add(v, title.clone(), s.doc.text())
+    if r.ok {
+        s.fingerprint = r.fingerprint.clone()
+        s.notes = r.notes
+        s.active_title = title.clone()
+        s.title_input = title.clone()
+        s.status = "Saved to vault: ${title}"
+    } else {
+        s.status = "Save failed: ${r.reason}"
+    }
+}
+
 /// Window shell: one standard dark window, traffic lights centered in the custom header.
 fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window(ui.app.MAIN, "KeeNote", 980.0, 660.0)
@@ -225,11 +397,18 @@ pub fn main() -> u8 {
         doc: move doc
         pane
         path: "note.md"
-        status: "Not saved"
+        status: "Locked"
         sidebar_open: false
         files: Vec.new()
+        vault_path: "Notes.kdbx"
+        password: ""
+        vault_open: false
+        fingerprint: ""
+        notes: Vec.new()
+        active_title: ""
+        title_input: ""
     }
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc } {
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let status: u8 = 0u8
@@ -241,9 +420,19 @@ pub fn main() -> u8 {
                     }
                 }
                 .Path(p) => { s.path = move p }
+                .VaultPath(p) => { s.vault_path = move p }
+                .Password(p) => { s.password = move p }
+                .Title(p) => { s.title_input = move p }
+                .Unlock => unlock_vault(mut s)
+                .OpenVaultNote(title) => open_vault_note(mut s, title)
+                .NewNote => create_note(mut s)
                 .Save => {
-                    save_text(mut s)
-                    if s.sidebar_open { s.files = list_notes(".") }
+                    if s.active_title.len() > 0u64 {
+                        save_vault_note(mut s)
+                    } else {
+                        save_text(mut s)
+                        if s.sidebar_open { s.files = list_notes(".") }
+                    }
                 }
                 .ToggleSidebar => {
                     s.sidebar_open = !s.sidebar_open
@@ -289,7 +478,7 @@ test "save writes the Markdown text to the path" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("s-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
         save_text(mut s)
         assert s.status.starts_with("Saved to")
         assert (std.sys.Fs.read_text("/note.md") ?? "") == "# Title\n\nbody"
@@ -316,7 +505,7 @@ test "open_note loads a file into the editor and updates the path" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("o-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
         open_note(mut s, "/other.md")
         assert s.doc.text() == "# Other\n\nbody"
         assert s.path == "/other.md"
@@ -332,7 +521,7 @@ test "open_note clears the document for an empty file" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("e-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
         open_note(mut s, "/empty.md")
         assert s.doc.text() == ""
         assert s.path == "/empty.md"
@@ -346,10 +535,87 @@ test "open_note leaves the document intact when the file is missing" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("m-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
         open_note(mut s, "/missing.md")
         assert s.doc.text() == "# Keep"
         assert s.path == "note.md"
         assert s.status.starts_with("Open failed")
+    }
+}
+
+test "vault flow: unlock, create a note, edit it, rename it, and refuse a ghost entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("kn_flow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let vault = td.join("vault.kdbx")?
+        let pw = "probe-pass-1234"
+        let mk: Vec<str> = Vec.new()
+        mk.push("db-create")
+        mk.push("-p")
+        mk.push(vault.clone())
+        assert run_cli_stdin(mk, "${pw}\n${pw}\n").ok
+        let .Some(doc) = ui.SharedDocument.new(ui.key("f-doc"), "# Note\n", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false
+            return
+        }
+        let .Some(pane) = doc.mount(ui.key("f-pane"), 1u64) else { assert false; return }
+        let s = State {
+            doc: move doc, pane
+            path: "note.md", status: "Locked", sidebar_open: false, files: Vec.new()
+            vault_path: vault.clone(), password: "wrong-password", vault_open: false, fingerprint: "", notes: Vec.new()
+            active_title: "", title_input: ""
+        }
+        // wrong password keeps the vault locked
+        unlock_vault(mut s)
+        assert !s.vault_open
+        assert s.status.starts_with("Unlock failed")
+        // right password unlocks and sees an empty vault
+        s.password = pw.clone()
+        unlock_vault(mut s)
+        assert s.vault_open
+        assert s.notes.len() == 0u64
+        assert s.status.starts_with("Unlocked")
+        // new note takes the document text and becomes the active note
+        create_note(mut s)
+        assert s.status.starts_with("Saved to vault")
+        assert s.active_title == "Untitled"
+        assert s.notes.len() == 1u64
+        let first_id = s.notes[0u64].id.clone()
+        assert first_id.len() == 36u64
+        // edit text and save
+        replace_text(mut s, "# Note v2\n\nbody")
+        s.status = "Unsaved changes"
+        save_vault_note(mut s)
+        assert s.status.starts_with("Saved to vault")
+        assert s.notes[0u64].notes == "# Note v2\n\nbody"
+        assert s.notes[0u64].id == first_id
+        // rename through the title field
+        s.title_input = "Renamed"
+        save_vault_note(mut s)
+        assert s.status.starts_with("Saved to vault")
+        assert s.active_title == "Renamed"
+        assert s.notes[0u64].title == "Renamed"
+        assert s.notes[0u64].id == first_id
+        // a second new note is created and selected
+        create_note(mut s)
+        assert s.active_title == "Untitled"
+        assert s.notes.len() == 2u64
+        // clearing a written body is refused: keepassxc-cli 2.8.0 ignores an empty --notes
+        replace_text(mut s, "")
+        save_vault_note(mut s)
+        assert s.status.starts_with("Save failed")
+        assert s.status.contains("cannot clear")
+        // an empty title is refused
+        replace_text(mut s, "keep this text")
+        s.title_input = "   "
+        save_vault_note(mut s)
+        assert s.status.starts_with("Save failed")
+        assert s.status.contains("title cannot be empty")
+        // saving to an entry that is gone keeps the text and reports the failure
+        s.active_title = "Ghost"
+        s.title_input = "Ghost"
+        save_vault_note(mut s)
+        assert s.status.starts_with("Save failed")
+        assert s.doc.text() == "keep this text"
     }
 }
