@@ -88,5 +88,9 @@ github-init username repo-name:
     jj bookmark track main --remote=github
     jj git push --remote github
 
+github-push-init:
+    jj bookmark track main --remote=github
+    jj git push --remote github --bookmark main
+
 github-push:
     jj git push --remote github --bookmark main
