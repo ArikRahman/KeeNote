@@ -1,6 +1,6 @@
-New repo from scratch
+# New repo from scratch
 
- ```sh
+```sh
    mkdir KeeNote && cd KeeNote
    jj git init                      # creates .jj + .git (colocated is default)
 
@@ -9,14 +9,14 @@ New repo from scratch
    jj bookmark create main -r @-   # point main at that commit
    jj git remote add origin <url>   # e.g. user.tngl.sh@tangled.org:did:plc:esdfsfsdfdsf12343
    jj git push --remote origin --bookmark main
- ```
+```
 
- For GitHub, the URL is https://github.com/<owner>/<repo>.git; for Tangled use the SSH-style URL.
+For GitHub, the URL is `https://github.com/<owner>/<repo>.git`; for Tangled use the SSH-style URL.
 
- Everyday loop after that
+## Everyday loop after that
 
- ```sh
+```sh
    jj commit -m "msg"
    jj bookmark set main -r @-       # bookmarks don't move on their own
    jj git push --remote origin --bookmark main
- ```
+```
