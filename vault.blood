@@ -25,6 +25,12 @@ struct GroupFrame {
     name: str
 }
 
+/// Entry plus whether it sits inside the Recycle Bin (`rm` moves deleted entries there).
+struct ParsedEntry {
+    note: VaultNote
+    recycled: bool
+}
+
 /// First existing `keepassxc-cli` on the usual install paths, else the bare name for PATH lookup.
 fn cli_program() -> str needs { std.sys.Fs } {
     let candidates: Vec<str> = Vec.new()
@@ -147,10 +153,10 @@ fn group_path(groups: Vec<GroupFrame>) -> str {
     out
 }
 
-/// Parses `keepassxc-cli export -q` XML into the vault's notes. Entries inside the Recycle Bin
-/// group and inside `<History>` snapshots are skipped. Returns `.None` on malformed XML.
-pub fn parse_export(xml_text: str) -> Option<Vec<VaultNote>> {
-    let notes: Vec<VaultNote> = Vec.new()
+/// Parses every entry (Recycle Bin included) from `keepassxc-cli export -q` XML.
+/// Returns `.None` on malformed XML.
+fn parse_entries(xml_text: str) -> Option<Vec<ParsedEntry>> {
+    let notes: Vec<ParsedEntry> = Vec.new()
     let sc = xml.Scanner.new()
     let src = std.bytes.Bytes.new()
     src.push_str(xml_text)
@@ -274,9 +280,10 @@ pub fn parse_export(xml_text: str) -> Option<Vec<VaultNote>> {
                                     in_string = false
                                 }
                             } else if depth == entry_depth && t.named(buf, "Entry") {
-                                if !group_in_recycle(groups, recycle_uuid) {
-                                    notes.push(VaultNote { id: cur_id.clone(), title: cur_title.clone(), notes: cur_notes.clone(), group: group_path(groups) })
-                                }
+                                notes.push(ParsedEntry {
+                                    note: VaultNote { id: cur_id.clone(), title: cur_title.clone(), notes: cur_notes.clone(), group: group_path(groups) },
+                                    recycled: group_in_recycle(groups, recycle_uuid),
+                                })
                                 entry_open = false
                             }
                         } else if groups.len() > 0u64 {
@@ -311,6 +318,49 @@ pub fn parse_export(xml_text: str) -> Option<Vec<VaultNote>> {
         }
     }
     if failed { .None } else { .Some(notes) }
+}
+
+/// Parses `keepassxc-cli export -q` XML into the vault's visible notes. Entries inside the Recycle
+/// Bin group and inside `<History>` snapshots are skipped. Returns `.None` on malformed XML.
+pub fn parse_export(xml_text: str) -> Option<Vec<VaultNote>> {
+    match parse_entries(xml_text) {
+        .None => .None
+        .Some(entries) => {
+            let notes: Vec<VaultNote> = Vec.new()
+            for e in entries {
+                if !e.recycled {
+                    notes.push(e.note.clone())
+                }
+            }
+            .Some(notes)
+        }
+    }
+}
+
+/// Reason to show when `add` fails because `title` is occupied by a Recycle Bin entry and no live
+/// note has that title; `.None` otherwise.
+fn recycle_conflict_reason(xml_text: str, title: str) -> Option<str> {
+    match parse_entries(xml_text) {
+        .None => .None
+        .Some(entries) => {
+            let live = false
+            let trashed = false
+            for e in entries {
+                if e.note.title == title {
+                    if e.recycled {
+                        trashed = true
+                    } else {
+                        live = true
+                    }
+                }
+            }
+            if !live && trashed {
+                .Some("Title is in Recycle Bin; remove it in KeePassXC or pick another title")
+            } else {
+                .None
+            }
+        }
+    }
 }
 
 /// Where the vault lives plus the in-memory secrets/state needed to write it.
@@ -372,10 +422,10 @@ pub fn vault_open(path: str, password: str) -> VaultResult needs { std.sys.Proce
     }
 }
 
-/// Copies the vault to a private sibling temp (created 0600 by `Fs.write`), runs `edit` on the
-/// copy and replaces the vault durably while preserving its mode. The original vault file is
+/// Copies the vault to a private sibling temp (created 0600 by `Fs.write`), runs `subcommand` on
+/// the copy and replaces the vault durably while preserving its mode. The original vault file is
 /// never written by the CLI.
-fn save_through_cli(path: str, password: str, extra_args: Vec<str>, entry: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+fn write_through_cli(path: str, password: str, subcommand: str, extra_args: Vec<str>, entry: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let before = match read_vault_bytes(path) {
         .Some(bytes) => bytes
         .None => return .Err("Cannot read vault file")
@@ -391,7 +441,7 @@ fn save_through_cli(path: str, password: str, extra_args: Vec<str>, entry: str) 
         return .Err("Cannot write temporary vault copy")
     }
     let args: Vec<str> = Vec.new()
-    args.push("edit")
+    args.push(subcommand.clone())
     args.push("-q")
     for a in extra_args {
         args.push(a.clone())
@@ -401,7 +451,7 @@ fn save_through_cli(path: str, password: str, extra_args: Vec<str>, entry: str) 
     let r = run_cli(args, password)
     if !r.ok {
         remove_quiet(tmp.clone())
-        let why = if r.stderr.trim().len() > 0u64 { r.stderr.trim().clone() } else { "keepassxc-cli rejected the edit" }
+        let why = if r.stderr.trim().len() > 0u64 { r.stderr.trim().clone() } else { "keepassxc-cli rejected the ${subcommand}" }
         return .Err(why)
     }
     let updated = match read_vault_bytes(tmp.clone()) {
@@ -448,7 +498,24 @@ pub fn vault_save(v: VaultRef, old_title: str, new_title: str, notes: str) -> Va
     if extra.len() == 0u64 {
         return failed("Nothing to save")
     }
-    match save_through_cli(v.path.clone(), v.password.clone(), extra, old_title.clone()) {
+    match write_through_cli(v.path.clone(), v.password.clone(), "edit", extra, old_title.clone()) {
+        .Err(reason) => failed(reason),
+        .Ok(_) => vault_open(v.path, v.password)
+    }
+}
+
+/// Deletes the entry titled `title` by moving it to KeePassXC's Recycle Bin (`keepassxc-cli rm`)
+/// on a 0600 temp copy, then atomically replacing the vault. Refuses when the vault changed on
+/// disk. Returns refreshed visible notes + fingerprint.
+pub fn vault_delete(v: VaultRef, title: str) -> VaultResult needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let before = match read_vault_bytes(v.path.clone()) {
+        .Some(bytes) => bytes
+        .None => return failed("Cannot read vault file")
+    }
+    if sha256_hex(before.view_of()) != v.fingerprint {
+        return failed("Vault changed on disk; delete refused")
+    }
+    match write_through_cli(v.path.clone(), v.password.clone(), "rm", Vec.new(), title.clone()) {
         .Err(reason) => failed(reason),
         .Ok(_) => vault_open(v.path, v.password)
     }
@@ -485,6 +552,15 @@ pub fn vault_add(v: VaultRef, title: str, notes: str) -> VaultResult needs { std
     if !r.ok {
         remove_quiet(tmp.clone())
         let why = if r.stderr.trim().len() > 0u64 { r.stderr.trim().clone() } else { "keepassxc-cli rejected the new note" }
+        if why.contains("Could not create entry") {
+            let ex = cli_export(v.path.clone(), v.password.clone())
+            if ex.ok {
+                match recycle_conflict_reason(ex.stdout, title.clone()) {
+                    .Some(clear) => return failed(clear)
+                    .None => {}
+                }
+            }
+        }
         return failed(why)
     }
     let updated = match read_vault_bytes(tmp.clone()) {
@@ -593,6 +669,53 @@ test "vault operations: wrong password, duplicate title, stale fingerprint, empt
         assert renamed_empty.ok
         assert renamed_empty.notes.len() == 2u64
         // no temp copies left beside the vault
+        let entries = std.sys.Fs.list(td.path()) ?? []
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "vault.kdbx"
+    }
+}
+
+test "vault delete recycles the note and reports recycle-bin title conflicts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("kn_del")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("vault.kdbx")?
+        let pw = "probe-pass-1234"
+        let mk: Vec<str> = Vec.new()
+        mk.push("db-create")
+        mk.push("-p")
+        mk.push(path.clone())
+        assert run_cli_stdin(mk, "${pw}\n${pw}\n").ok
+        let opened = vault_open(path.clone(), pw)
+        assert opened.ok
+        let v0 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: opened.fingerprint.clone() }
+        let added = vault_add(v0, "Keep", "body K")
+        assert added.ok
+        let v1 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: added.fingerprint.clone() }
+        let added2 = vault_add(v1, "Drop", "body D")
+        assert added2.ok
+        assert added2.notes.len() == 2u64
+        // stale fingerprint refuses the delete
+        let stale_ref = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: opened.fingerprint.clone() }
+        let stale = vault_delete(stale_ref, "Drop")
+        assert !stale.ok
+        assert stale.reason.contains("changed on disk")
+        // delete recycles: the note disappears from the visible list
+        let v2 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: added2.fingerprint.clone() }
+        let gone = vault_delete(v2, "Drop")
+        assert gone.ok
+        assert gone.notes.len() == 1u64
+        assert gone.notes[0u64].title == "Keep"
+        // missing title is refused
+        let v3 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: gone.fingerprint.clone() }
+        let missing = vault_delete(v3, "Nope")
+        assert !missing.ok
+        // the trashed title stays occupied in the Recycle Bin: add reports a clear reason
+        let v4 = VaultRef { path: path.clone(), password: pw.clone(), fingerprint: gone.fingerprint.clone() }
+        let clash = vault_add(v4, "Drop", "new body")
+        assert !clash.ok
+        assert clash.reason.contains("Recycle Bin")
+        // vault stays the only file in the directory (no temp copies left behind)
         let entries = std.sys.Fs.list(td.path()) ?? []
         assert entries.len() == 1u64
         assert entries[0u64].name == "vault.kdbx"

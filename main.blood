@@ -23,6 +23,10 @@ enum Msg {
     OpenVaultNote(str)
     Title(str)
     NewNote
+    TogglePassword
+    DeleteNote(str)
+    CancelDelete
+    ConfirmDelete
 }
 
 /// Editor state: one shared document, its mounted pane, the save path, a status line and the sidebar.
@@ -35,11 +39,13 @@ struct State {
     files: Vec<str>
     vault_path: str
     password: str
+    show_password: bool
     vault_open: bool
     fingerprint: str
     notes: Vec<VaultNote>
     active_title: str
     title_input: str
+    pending_delete: str
 }
 
 /// Lists the Markdown files in `dir`, sorted by name.
@@ -109,6 +115,36 @@ fn open_note(mut s: State, path: str) needs { std.sys.Fs } requires path.len() >
     }
 }
 
+/// Builds the masked display of `secret`: one `*` per byte.
+fn mask_secret(secret: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < secret.len() {
+        out.push("*")
+        i += 1u64
+    }
+    out
+}
+
+/// Maps an edit of the masked display back onto the real secret by finding
+/// the smallest changed byte range between the old and new display.
+fn unmask_edit(secret: str, shown: str, edited: str) -> str {
+    let n_old = shown.len()
+    let n_new = edited.len()
+    let pre: u64 = 0u64
+    while pre < n_old && pre < n_new && shown.byte(pre) == edited.byte(pre) {
+        pre += 1u64
+    }
+    let suf: u64 = 0u64
+    while suf < n_old - pre && suf < n_new - pre && shown.byte(n_old - 1u64 - suf) == edited.byte(n_new - 1u64 - suf) {
+        suf += 1u64
+    }
+    let mid = edited[pre..n_new - suf]
+    let h_end = secret.floor_char_boundary(pre)
+    let t_start = secret.floor_char_boundary(secret.len() - suf)
+    "${secret[0..h_end]}${mid}${secret[t_start..secret.len()]}"
+}
+
 /// Number of whitespace-separated words in `text`.
 fn count_words(text: str) -> u64 ensures { r => r <= text.len() } {
     let flat = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
@@ -121,9 +157,9 @@ fn count_words(text: str) -> u64 ensures { r => r <= text.len() } {
 
 /// Status-dot color: green saved, amber pending, red failed, subtle idle.
 fn status_color(status: str, t: ui.Theme) -> ui.Color {
-    if status.starts_with("Save failed") || status.starts_with("Open failed") {
+    if status.starts_with("Save failed") || status.starts_with("Open failed") || status.starts_with("Delete failed") {
         ui.Color.from_rgb(0xfb9890u32, 1.0)
-    } else if status.starts_with("Saved to") {
+    } else if status.starts_with("Saved to") || status.starts_with("Deleted") {
         ui.Color.from_rgb(0x7ccd8eu32, 1.0)
     } else if status == "Unsaved changes" || status == "Enter a file path" {
         ui.Color.from_rgb(0xe0ae57u32, 1.0)
@@ -155,7 +191,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let item_text_st = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(t.muted))
     let active_text_st = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM)).with_color(ui.Color.from_rgb(0xfca5a5u32, 1.0)))
     let toggle_label = if s.sidebar_open { "Hide" } else { "Files" }
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+    v.stack("root", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
+    v.col("content", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
         if !s.vault_open {
             v.col("unlock", ui.Box { h: .Fill, w: .Fill, gap: 0.0, align: .Center, justify: .Center, style: body_st }) { mut v =>
                 v.col("unlock-card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
@@ -165,8 +202,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                     v.text("unlock-hint", "Master password for the KDBX vault", muted_st)
                     v.field("vault-path", "Vault file", s.vault_path.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.VaultPath(p) })
-                    v.field("vault-password", "Password", s.password.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.Password(p) })
-                    v.text("password-note", "Shown in plain text: no masked field in ui yet", subtle_st)
+                    let pw_shown = if s.show_password { s.password.clone() } else { mask_secret(s.password.clone()) }
+                    let pw_label = if s.show_password { "Hide" } else { "Show" }
+                    v.row("password-row", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.field("vault-password", "Password", pw_shown, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st }, { move p => Msg.Password(p) })
+                        ui.kit.button(mut v, "toggle-password", pw_label, ui.kit.ButtonStyle { kind: .Ghost }, .Dark, Msg.TogglePassword)
+                    }
+                    v.text("password-note", "Masked with * — Show reveals the password", subtle_st)
                     ui.kit.button(mut v, "unlock-button", "Unlock", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Unlock)
                     v.text("unlock-status", s.status.clone(), muted_st)
                 }
@@ -200,10 +242,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                 let title = n.title.clone()
                                 let row_st = if title == s.active_title { active_st } else { item_st }
                                 let label_st = if title == s.active_title { active_text_st } else { item_text_st }
-                                v.row("vnote-${title}", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-                                    v.text("name", title.clone(), label_st)
+                                v.row("vnote-${title}", ui.Box { h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center, style: row_st }) { mut v =>
+                                    v.row("vnote-open-${title}", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                        v.text("name", title.clone(), label_st)
+                                    }
+                                    v.on_click(Msg.OpenVaultNote(title.clone()))
+                                    ui.kit.icon_button(mut v, "vnote-del-${title}", "Delete note", "trash", .Sm, .Ghost, .Dark, Msg.DeleteNote(title.clone()))
                                 }
-                                v.on_click(Msg.OpenVaultNote(title))
                             }
                         }
                         ui.kit.divider_h(mut v, "sidebar-rule", .Dark)
@@ -249,6 +294,18 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("status", s.status.clone(), muted_st)
                 v.spacer("footer-gap", .Fill, .Fixed { pt: 0.0 })
                 v.text("stats", "${count_words(s.doc.text())} words  ·  ${s.doc.line_count()} lines", subtle_st)
+            }
+        }
+    }
+        ui.kit.dialog(mut v, "delete-dialog", s.pending_delete.len() > 0u64, "Delete note", .Dark, Msg.CancelDelete) { mut v =>
+            v.text("delete-body", "Move \"${s.pending_delete}\" to the KeePassXC Recycle Bin? You can restore it in KeePassXC.", muted_st)
+            if s.pending_delete == s.active_title && s.status == "Unsaved changes" {
+                v.text("delete-warn", "Unsaved changes in this note will be discarded.", subtle_st)
+            }
+            v.row("delete-actions", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                v.spacer("delete-gap", .Fill, .Fixed { pt: 0.0 })
+                ui.kit.button(mut v, "delete-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, Msg.CancelDelete)
+                ui.kit.button(mut v, "delete-confirm", "Delete", ui.kit.ButtonStyle { kind: .Danger }, .Dark, Msg.ConfirmDelete)
             }
         }
     }
@@ -382,6 +439,26 @@ fn create_note(mut s: State) needs { std.sys.Process, std.sys.Fs, std.os.Libc, s
     }
 }
 
+/// Deletes the vault note titled `title` (moves it to KeePassXC's Recycle Bin). Clears the editor
+/// and selection when the deleted note was the active one.
+fn delete_vault_note(mut s: State, title: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let v = VaultRef { path: s.vault_path.clone(), password: s.password.clone(), fingerprint: s.fingerprint.clone() }
+    let r = vault_delete(v, title.clone())
+    s.pending_delete = ""
+    if r.ok {
+        s.fingerprint = r.fingerprint.clone()
+        s.notes = r.notes
+        if s.active_title == title {
+            replace_text(mut s, "")
+            s.active_title = ""
+            s.title_input = ""
+        }
+        s.status = "Deleted ${title}"
+    } else {
+        s.status = "Delete failed: ${r.reason}"
+    }
+}
+
 /// Window shell: one standard dark window, traffic lights centered in the custom header.
 fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window(ui.app.MAIN, "KeeNote", 980.0, 660.0)
@@ -402,11 +479,13 @@ pub fn main() -> u8 {
         files: Vec.new()
         vault_path: "Notes.kdbx"
         password: ""
+        show_password: false
         vault_open: false
         fingerprint: ""
         notes: Vec.new()
         active_title: ""
         title_input: ""
+        pending_delete: ""
     }
     provide { std.sys.Host, ui.WindowHost, std.os.Libc } {
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -421,11 +500,27 @@ pub fn main() -> u8 {
                 }
                 .Path(p) => { s.path = move p }
                 .VaultPath(p) => { s.vault_path = move p }
-                .Password(p) => { s.password = move p }
+                .Password(p) => {
+                    if s.show_password {
+                        s.password = move p
+                    } else {
+                        let shown = mask_secret(s.password.clone())
+                        let real = s.password.clone()
+                        s.password = unmask_edit(real, shown, p)
+                    }
+                }
+                .TogglePassword => { s.show_password = !s.show_password }
                 .Title(p) => { s.title_input = move p }
                 .Unlock => unlock_vault(mut s)
                 .OpenVaultNote(title) => open_vault_note(mut s, title)
                 .NewNote => create_note(mut s)
+                .DeleteNote(title) => { s.pending_delete = move title }
+                .CancelDelete => { s.pending_delete = "" }
+                .ConfirmDelete => {
+                    if s.pending_delete.len() > 0u64 {
+                        delete_vault_note(mut s, s.pending_delete.clone())
+                    }
+                }
                 .Save => {
                     if s.active_title.len() > 0u64 {
                         save_vault_note(mut s)
@@ -478,7 +573,7 @@ test "save writes the Markdown text to the path" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("s-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
+        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", show_password: false, vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "", pending_delete: "" }
         save_text(mut s)
         assert s.status.starts_with("Saved to")
         assert (std.sys.Fs.read_text("/note.md") ?? "") == "# Title\n\nbody"
@@ -505,7 +600,7 @@ test "open_note loads a file into the editor and updates the path" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("o-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
+        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", show_password: false, vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "", pending_delete: "" }
         open_note(mut s, "/other.md")
         assert s.doc.text() == "# Other\n\nbody"
         assert s.path == "/other.md"
@@ -521,7 +616,7 @@ test "open_note clears the document for an empty file" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("e-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
+        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", show_password: false, vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "", pending_delete: "" }
         open_note(mut s, "/empty.md")
         assert s.doc.text() == ""
         assert s.path == "/empty.md"
@@ -535,7 +630,7 @@ test "open_note leaves the document intact when the file is missing" {
             return
         }
         let .Some(pane) = doc.mount(ui.key("m-pane"), 1u64) else { assert false; return }
-        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "" }
+        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new(), vault_path: "Notes.kdbx", password: "", show_password: false, vault_open: false, fingerprint: "", notes: Vec.new(), active_title: "", title_input: "", pending_delete: "" }
         open_note(mut s, "/missing.md")
         assert s.doc.text() == "# Keep"
         assert s.path == "note.md"
@@ -562,8 +657,8 @@ test "vault flow: unlock, create a note, edit it, rename it, and refuse a ghost 
         let s = State {
             doc: move doc, pane
             path: "note.md", status: "Locked", sidebar_open: false, files: Vec.new()
-            vault_path: vault.clone(), password: "wrong-password", vault_open: false, fingerprint: "", notes: Vec.new()
-            active_title: "", title_input: ""
+            vault_path: vault.clone(), password: "wrong-password", show_password: false, vault_open: false, fingerprint: "", notes: Vec.new()
+            active_title: "", title_input: "", pending_delete: ""
         }
         // wrong password keeps the vault locked
         unlock_vault(mut s)
@@ -617,5 +712,85 @@ test "vault flow: unlock, create a note, edit it, rename it, and refuse a ghost 
         save_vault_note(mut s)
         assert s.status.starts_with("Save failed")
         assert s.doc.text() == "keep this text"
+    }
+}
+
+test "password masking maps edits back onto the real secret" {
+    let shown = mask_secret("hunter2")
+    assert shown == "*******"
+    assert mask_secret("") == ""
+    // append
+    assert unmask_edit("hunter2", shown, "*******x") == "hunter2x"
+    // insert in the middle
+    assert unmask_edit("hunter2", shown, "***Q****") == "hunQter2"
+    // deletion shrinks from the tail (masked displays are indistinguishable)
+    assert unmask_edit("hunter2", shown, "*****") == "hunte"
+    // replace a byte
+    assert unmask_edit("hunter2", shown, "******Z") == "hunterZ"
+    // clear
+    assert unmask_edit("hunter2", shown, "") == ""
+}
+
+test "delete flow: confirm clears the active note, failure keeps state" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("kn_del_ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let vault = td.join("vault.kdbx")?
+        let pw = "probe-pass-1234"
+        let mk: Vec<str> = Vec.new()
+        mk.push("db-create")
+        mk.push("-p")
+        mk.push(vault.clone())
+        assert run_cli_stdin(mk, "${pw}\n${pw}\n").ok
+        let .Some(doc) = ui.SharedDocument.new(ui.key("dd-doc"), "# Note\n", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false
+            return
+        }
+        let .Some(pane) = doc.mount(ui.key("dd-pane"), 1u64) else { assert false; return }
+        let s = State {
+            doc: move doc, pane
+            path: "note.md", status: "Locked", sidebar_open: true, files: Vec.new()
+            vault_path: vault.clone(), password: pw.clone(), show_password: false, vault_open: false, fingerprint: "", notes: Vec.new()
+            active_title: "", title_input: "", pending_delete: ""
+        }
+        unlock_vault(mut s)
+        assert s.vault_open
+        // two notes: Alpha then Beta (active)
+        create_note(mut s)
+        s.title_input = "Alpha"
+        save_vault_note(mut s)
+        create_note(mut s)
+        s.title_input = "Beta"
+        save_vault_note(mut s)
+        assert s.notes.len() == 2u64
+        assert s.active_title == "Beta"
+        let good_fp = s.fingerprint.clone()
+        // a stale fingerprint surfaces a failure and keeps the notes
+        s.fingerprint = "stale"
+        delete_vault_note(mut s, "Alpha")
+        assert s.pending_delete == ""
+        assert s.status.starts_with("Delete failed")
+        assert s.notes.len() == 2u64
+        s.fingerprint = good_fp
+        // deleting the active note clears the editor and selection
+        replace_text(mut s, "unsaved Beta edits")
+        s.status = "Unsaved changes"
+        s.pending_delete = "Beta"
+        delete_vault_note(mut s, s.pending_delete.clone())
+        assert s.pending_delete == ""
+        assert s.status == "Deleted Beta"
+        assert s.active_title == ""
+        assert s.title_input == ""
+        assert s.doc.text() == ""
+        assert s.notes.len() == 1u64
+        assert s.notes[0u64].title == "Alpha"
+        // deleting another note keeps the editor text
+        replace_text(mut s, "# Draft")
+        s.status = "Unsaved changes"
+        s.pending_delete = "Alpha"
+        delete_vault_note(mut s, s.pending_delete.clone())
+        assert s.status == "Deleted Alpha"
+        assert s.doc.text() == "# Draft"
+        assert s.notes.len() == 0u64
     }
 }
