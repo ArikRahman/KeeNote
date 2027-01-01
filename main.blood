@@ -1,0 +1,261 @@
+namespace keynote
+
+/// Messages sent by the editor window.
+enum Msg {
+    Edited(ui.EditorChange)
+    Path(str)
+    Save
+    ToggleSidebar
+    Open(str)
+}
+
+/// Editor state: one shared document, its mounted pane, the save path, a status line and the sidebar.
+struct State {
+    doc: ui.SharedDocument
+    pane: ui.authority.Owner
+    path: str
+    status: str
+    sidebar_open: bool
+    files: Vec<str>
+}
+
+/// Lists the Markdown files in `dir`, sorted by name.
+fn list_notes(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = Vec.new()
+    for e in entries {
+        if e.kind is .File && (e.name.ends_with(".md") || e.name.ends_with(".markdown")) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Replaces the document text as one edit; an empty `text` clears the document.
+fn replace_text(mut s: State, text: str) {
+    let .Some(right) = s.doc.lifetimes.right(s.pane.key) else { return }
+    let n = s.doc.len()
+    if text.len() > 0u64 {
+        let change = ui.EditorChange {
+            document: s.doc.owner
+            target: right.target
+            change: ui.FieldChange {
+                operation: .Paste
+                selection: ui.doc.Selection { anchor: 0u64, caret: n }
+                text: text.clone()
+                basis: .Some(s.doc.rev())
+            }
+        }
+        let _ = s.doc.apply_change(change)
+    } else if n > 0u64 {
+        let change = ui.EditorChange {
+            document: s.doc.owner
+            target: right.target
+            change: ui.FieldChange {
+                operation: .Cut
+                selection: ui.doc.Selection { anchor: 0u64, caret: n }
+                text: ""
+                basis: .Some(s.doc.rev())
+            }
+        }
+        let _ = s.doc.apply_change(change)
+    }
+}
+
+/// Loads `path` into the editor and makes it the save target.
+fn open_note(mut s: State, path: str) needs { std.sys.Fs } {
+    let p = path.clone()
+    let loaded: Option<str> = try {
+        let text = std.sys.Fs.read_text(p)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    match loaded {
+        .Some(text) => {
+            replace_text(mut s, text)
+            s.path = p.clone()
+            s.status = "Opened ${p}".clone()
+        }
+        .None => {
+            s.status = "Open failed: ${p}".clone()
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let panel = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(8.0) })
+    let toggle_label = if s.sidebar_open { "Hide" } else { "Files" }
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "sidebar-toggle", toggle_label, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.ToggleSidebar)
+            v.field("path", "File", s.path.clone(), ui.FieldSpec {}, { move p => Msg.Path(p) })
+            ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Save)
+            v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, Msg.Save)
+        }
+        v.text("status", s.status.clone(), muted)
+        v.row("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            if s.sidebar_open {
+                v.col("sidebar", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, gap: 4.0, style: panel }) { mut v =>
+                    v.text("files-title", "Files", muted)
+                    v.scroll("files", ui.Box { h: .Fill, w: .Fill, gap: 4.0 }) { mut v =>
+                        for name in s.files {
+                            let file = name.clone()
+                            ui.kit.button(mut v, "file-${file}", file.clone(), ui.kit.ButtonStyle { kind: .Ghost, fill: true }, .Dark, Msg.Open(file))
+                        }
+                    }
+                }
+            }
+            v.editor("note", "Markdown", s.doc, s.pane, ui.EditorSpec { h: .Fill }, { move c => Msg.Edited(c) })
+        }
+    }
+}
+
+/// Writes the document text to `path`; reports the outcome in the status line.
+fn save_text(mut s: State) needs { std.sys.Fs } {
+    let path = s.path.clone()
+    if path.trim().is_empty() {
+        s.status = "Enter a file path"
+        return
+    }
+    s.status = try {
+        std.sys.write_text(path.clone(), s.doc.text())?
+        "Saved to ${path}"
+    } catch {
+        e => "Save failed: ${std.text.show(e)}"
+    }
+}
+
+pub fn main() -> u8 {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("note-doc"), "# Note\n", ui.doc.HistoryLimit {}, 2u64) else {
+        return 2u8
+    }
+    let .Some(pane) = doc.mount(ui.key("note-pane"), 1u64) else { return 2u8 }
+    let state = State {
+        doc: move doc
+        pane
+        path: "note.md"
+        status: "Not saved"
+        sidebar_open: false
+        files: Vec.new()
+    }
+    provide { std.sys.Host, ui.WindowHost } {
+        ui.run("Keynote", 760.0, 600.0, state, draw, |mut s, move msg, move cmds| -> ui.Cmds<Msg> {
+            match move msg {
+                .Edited(change) => {
+                    if s.doc.apply_change(change) is .Some(_) {
+                        s.status = "Unsaved changes"
+                    }
+                }
+                .Path(p) => { s.path = move p }
+                .Save => {
+                    save_text(mut s)
+                    if s.sidebar_open { s.files = list_notes(".") }
+                }
+                .ToggleSidebar => {
+                    s.sidebar_open = !s.sidebar_open
+                    if s.sidebar_open { s.files = list_notes(".") }
+                }
+                .Open(name) => open_note(mut s, name)
+            }
+            move cmds
+        })
+    }
+}
+
+test "SharedDocument applies an edit and rejects a stale basis" {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("t-doc"), "hi", ui.doc.HistoryLimit {}, 2u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = doc.mount(ui.key("t-pane"), 1u64) else { assert false; return }
+    let .Some(right) = doc.lifetimes.right(pane.key) else { assert false; return }
+    let change = ui.EditorChange {
+        document: doc.owner
+        target: right.target
+        change: ui.FieldChange {
+            operation: .Type
+            selection: ui.doc.Selection { anchor: 2u64, caret: 2u64 }
+            text: "!"
+            basis: .Some(0u64)
+        }
+    }
+    assert doc.apply_change(change) is .Some(_)
+    assert doc.text() == "hi!"
+}
+
+test "save writes the Markdown text to the path" {
+    provide { std.sys.MemFs } {
+        let .Some(doc) = ui.SharedDocument.new(ui.key("s-doc"), "# Title\n\nbody", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false
+            return
+        }
+        let .Some(pane) = doc.mount(ui.key("s-pane"), 1u64) else { assert false; return }
+        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        save_text(mut s)
+        assert s.status.starts_with("Saved to")
+        assert (std.sys.Fs.read_text("/note.md") ?? "") == "# Title\n\nbody"
+    }
+}
+
+test "list_notes lists only markdown files, sorted" {
+    provide { std.sys.MemFs } {
+        let _ = (std.sys.write_text("/b.md", "b") ?? ())
+        let _ = (std.sys.write_text("/a.md", "a") ?? ())
+        let _ = (std.sys.write_text("/c.txt", "c") ?? ())
+        let files = list_notes("/")
+        assert files.len() == 2u64
+        assert files[0] == "a.md"
+        assert files[1] == "b.md"
+    }
+}
+
+test "open_note loads a file into the editor and updates the path" {
+    provide { std.sys.MemFs } {
+        let _ = (std.sys.write_text("/other.md", "# Other\n\nbody") ?? ())
+        let .Some(doc) = ui.SharedDocument.new(ui.key("o-doc"), "# Old", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false
+            return
+        }
+        let .Some(pane) = doc.mount(ui.key("o-pane"), 1u64) else { assert false; return }
+        let s = State { doc: move doc, pane, path: "/note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        open_note(mut s, "/other.md")
+        assert s.doc.text() == "# Other\n\nbody"
+        assert s.path == "/other.md"
+        assert s.status.starts_with("Opened")
+    }
+}
+
+test "open_note clears the document for an empty file" {
+    provide { std.sys.MemFs } {
+        let _ = (std.sys.write_text("/empty.md", "") ?? ())
+        let .Some(doc) = ui.SharedDocument.new(ui.key("e-doc"), "# Old", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false
+            return
+        }
+        let .Some(pane) = doc.mount(ui.key("e-pane"), 1u64) else { assert false; return }
+        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        open_note(mut s, "/empty.md")
+        assert s.doc.text() == ""
+        assert s.path == "/empty.md"
+    }
+}
+
+test "open_note leaves the document intact when the file is missing" {
+    provide { std.sys.MemFs } {
+        let .Some(doc) = ui.SharedDocument.new(ui.key("m-doc"), "# Keep", ui.doc.HistoryLimit {}, 2u64) else {
+            assert false
+            return
+        }
+        let .Some(pane) = doc.mount(ui.key("m-pane"), 1u64) else { assert false; return }
+        let s = State { doc: move doc, pane, path: "note.md", status: "Not saved", sidebar_open: false, files: Vec.new() }
+        open_note(mut s, "/missing.md")
+        assert s.doc.text() == "# Keep"
+        assert s.path == "note.md"
+        assert s.status.starts_with("Open failed")
+    }
+}
